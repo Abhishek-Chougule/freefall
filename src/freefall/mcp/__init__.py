@@ -20,6 +20,10 @@ from ..server import Session, socket_path
 
 Mode = Literal["dry-run", "background", "drive", "guide"]
 
+# freefall_wait_task: how often it asks the brain, and the longest one call waits.
+WAIT_POLL_S = 0.5
+WAIT_MAX_S = 120.0
+
 
 class LocalHTTP(FastMCP):
     def streamable_http_app(self):
@@ -162,6 +166,31 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         what actually happened before submitting the task again. An unknown id never answers
         for another task."""
         return await bridge.call("task_status", id=id)
+
+    @m.tool()
+    async def freefall_wait_task(id: int, timeout_s: float = 30.0) -> dict:
+        """Wait until the task `id` from freefall_run_task ends, then return its status, as
+        freefall_task_status does. Returns earlier with `timed_out: true` after `timeout_s`
+        seconds (1 to 120, default 30) while the task is still active or queued; call it again
+        to keep waiting. Saves polling freefall_task_status in a loop."""
+        if not isinstance(timeout_s, (int, float)) or timeout_s != timeout_s:
+            raise ValueError("timeout_s must be a number of seconds, 1 to 120")
+        deadline = asyncio.get_running_loop().time() + min(max(float(timeout_s), 1.0), WAIT_MAX_S)
+        while True:
+            status = await bridge.call("task_status", id=id)
+            if status.get("outcome") is not None:
+                return {**status, "timed_out": False}
+            if asyncio.get_running_loop().time() >= deadline:
+                return {**status, "timed_out": True}
+            await asyncio.sleep(WAIT_POLL_S)
+
+    @m.tool()
+    async def freefall_status() -> dict:
+        """Return the mode, the menu bar label, whether a task is running, whether the app is
+        holding the screen back, and the model specs in use, plus the `providers` and `deciders`
+        freefall_run_task accepts. No screenshot is taken or sent: use it before acting, and
+        freefall_observe when you need the screen."""
+        return await bridge.call("status")
 
     @m.tool()
     async def freefall_tasks() -> list[dict]:
