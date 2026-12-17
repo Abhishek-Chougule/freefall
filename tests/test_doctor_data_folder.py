@@ -74,6 +74,10 @@ def test_a_folder_other_users_can_read_is_reported_as_shared(tmp_path):
     assert "shared" in text and "other users can read it" in text
 
 
+@pytest.mark.skipif(
+    os.name != "nt" and os.geteuid() == 0,
+    reason="root writes through a 0500 folder, so the folder never looks read-only (Docker, some CI runners)",
+)
 def test_a_folder_that_cannot_be_written_is_reported(tmp_path):
     locked = tmp_path / "data"
     locked.mkdir()

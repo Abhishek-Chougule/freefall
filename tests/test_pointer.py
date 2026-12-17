@@ -630,10 +630,28 @@ def test_a_remote_dexter_server_goes_through_the_system_proxy(monkeypatch, url, 
     assert seen["uri"] == url and seen["proxy"] is proxy
 
 
+def _has_ipv6_loopback() -> bool:
+    """Some CI runners and containers have no IPv6 at all: there a connect to
+    [::1] fails with OSError (address family not supported), not a refusal."""
+    import socket
+
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+            sock.bind(("::1", 0))
+    except OSError:
+        return False
+    return True
+
+
 @pytest.mark.parametrize(
     "proxy_url, error",
     [
-        ("http://alice:s3cret@[::1]:1", "ConnectionRefusedError"),  # nothing listening
+        ("http://alice:s3cret@127.0.0.1:1", "ConnectionRefusedError"),  # nothing listening
+        pytest.param(
+            "http://alice:s3cret@[::1]:1",
+            "ConnectionRefusedError",
+            marks=pytest.mark.skipif(not _has_ipv6_loopback(), reason="no IPv6 loopback on this machine"),
+        ),
         ("ftp://alice:s3cret@[::1]:1", "InvalidProxy"),  # a scheme websockets cannot use
     ],
 )
