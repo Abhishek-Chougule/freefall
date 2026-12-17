@@ -125,6 +125,26 @@ _STOP_WORDS = {
     "остановись",
     "хватит",
     "отмена",
+    # Marathi, Bengali, Gujarati, Punjabi, Tamil, Telugu, Kannada, Malayalam, Urdu
+    "थांब",
+    "थांबा",
+    "थांबव",
+    "থামো",
+    "থামুন",
+    "રોકો",
+    "બંધ કરો",
+    "ਰੁਕੋ",
+    "ਬੰਦ ਕਰੋ",
+    "நிறுத்து",
+    "நிறுத்துங்கள்",
+    "ఆపు",
+    "ఆపండి",
+    "ನಿಲ್ಲಿಸು",
+    "ನಿಲ್ಲಿಸಿ",
+    "നിർത്തൂ",
+    "നിർത്തുക",
+    "رکو",
+    "بند کرو",
 }
 _STOP_WORDS = {_norm(w) for w in _STOP_WORDS}
 _POLITE = r"hey|ok|okay|please|freefall|s'il te plait|por favor|bitte|من فضلك"

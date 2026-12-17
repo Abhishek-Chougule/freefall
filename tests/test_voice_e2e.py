@@ -103,6 +103,16 @@ def test_noise_tags_are_not_a_request():
         "멈춰",
         "Стоп!",
         "रुको",
+        "थांबा",
+        "थांब.",
+        "থামো",
+        "બંધ કરો",
+        "ਰੁਕੋ",
+        "நிறுத்து",
+        "ఆపండి",
+        "ನಿಲ್ಲಿಸಿ",
+        "നിർത്തൂ",
+        "رکو",
     ],
 )
 def test_stop_words(text):
@@ -122,6 +132,8 @@ def test_stop_words(text):
         "[BLANK_AUDIO]",
         "",
         "Open the notes fixture",
+        "थांबा आणि नोट्स उघडा",
+        "ఆపు టైమర్",
     ],
 )
 def test_not_stop_words(text):
