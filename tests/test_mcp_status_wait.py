@@ -12,6 +12,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
+
+import pytest
 
 from mcp.shared.memory import create_connected_server_and_client_session
 
@@ -88,5 +91,147 @@ def test_wait_on_an_unknown_task_is_an_error():
             result = await c.call_tool("freefall_wait_task", {"id": 999})
             assert result.isError
             assert "unknown task" in " ".join(p.text for p in result.content if getattr(p, "text", None))
+
+    asyncio.run(run())
+
+
+# ------------------------------------------------ a backend switch mid-wait
+class LocalSession:
+    """Stand-in for the MCP server's local fallback Session. Each one numbers
+    its tasks from 1 (#1159), so task 1 in the second one is another task."""
+
+    made = []
+
+    def __init__(self, cfg):
+        self.closed = False
+        self.number = len(LocalSession.made) + 1
+        LocalSession.made.append(self)
+
+    async def call(self, op, **args):
+        assert op == "task_status" and args["id"] == 1 and not self.closed
+        if self.number == 1:
+            return dict(task_id=1, title="Open notes", state="active", notes=[], outcome=None)
+        return dict(task_id=1, title="Open notes", state="done", notes=["other task"], outcome="completed")
+
+    async def close(self):
+        self.closed = True
+
+
+def bridge_with_local_sessions(monkeypatch, tmp_path):
+    LocalSession.made = []
+    path = tmp_path / "control.sock"
+    monkeypatch.setattr(freefall_mcp, "socket_path", lambda _: path)
+    monkeypatch.setattr(freefall_mcp, "load_config", lambda: None)
+    monkeypatch.setattr(freefall_mcp, "Session", LocalSession)
+    return freefall_mcp.Bridge(), path
+
+
+async def app_answers(path):
+    """A brain with the app connected, answering every control request."""
+
+    async def handle(reader, writer):
+        await reader.readline()
+        writer.write(json.dumps({"value": {"mode": "dry-run"}}).encode() + b"\n")
+        await writer.drain()
+        writer.close()
+
+    return await asyncio.start_unix_server(handle, path=str(path))
+
+
+def text(result) -> str:
+    return " ".join(p.text for p in result.content if getattr(p, "text", None))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the brain's control socket is a Unix socket here")
+def test_wait_never_returns_another_tasks_result_after_the_local_session_is_replaced(monkeypatch, tmp_path):
+    monkeypatch.setattr(freefall_mcp, "WAIT_POLL_S", 0.05)
+    bridge, path = bridge_with_local_sessions(monkeypatch, tmp_path)
+
+    async def run():
+        async with create_connected_server_and_client_session(build(bridge)) as c:
+            waiting = asyncio.create_task(c.call_tool("freefall_wait_task", {"id": 1, "timeout_s": 10}))
+            while not LocalSession.made:
+                await asyncio.sleep(0.01)  # first lookup: local session 1, task 1 active
+            server = await app_answers(path)
+            assert body(await c.call_tool("freefall_status", {})) == {"mode": "dry-run"}
+            server.close()
+            await server.wait_closed()
+            path.unlink(missing_ok=True)
+            assert LocalSession.made[0].closed  # the app answered, so the bridge closed it
+            result = await asyncio.wait_for(waiting, 10)
+            assert len(LocalSession.made) == 2  # the next lookup made a new one, task 1 is "done" there
+            assert result.isError and "unknown task" in text(result)
+            assert "other task" not in text(result)
+
+    asyncio.run(run())
+
+
+def test_wait_on_one_local_session_keeps_its_task(monkeypatch, tmp_path):
+    """Same-session control: no switch, so the wait follows task 1 to its end."""
+    monkeypatch.setattr(freefall_mcp, "WAIT_POLL_S", 0.01)
+    bridge, _ = bridge_with_local_sessions(monkeypatch, tmp_path)
+    answers = iter(["active", "active", "done"])
+
+    async def call(self, op, **args):
+        state = next(answers)
+        return dict(task_id=1, state=state, outcome="completed" if state == "done" else None)
+
+    monkeypatch.setattr(LocalSession, "call", call)
+
+    async def run():
+        async with create_connected_server_and_client_session(build(bridge)) as c:
+            status = body(await c.call_tool("freefall_wait_task", {"id": 1, "timeout_s": 10}))
+            assert status["outcome"] == "completed" and status["timed_out"] is False
+            assert len(LocalSession.made) == 1
+
+    asyncio.run(run())
+
+
+class Scripted:
+    """A bridge that only answers task_status, as the tests script it."""
+
+    async def close(self):
+        pass
+
+
+def test_wait_ends_on_an_older_brains_answer_without_an_outcome(monkeypatch):
+    """A brain from before the outcome field reports state only: done and
+    stopped still end the wait instead of running out the timeout."""
+    monkeypatch.setattr(freefall_mcp, "WAIT_POLL_S", 0.01)
+
+    class OlderBrain(Scripted):
+        def __init__(self):
+            self.answers = iter(["active", "stopped"])
+
+        async def call(self, op, **args):
+            return dict(task_id=args["id"], state=next(self.answers))
+
+    async def run():
+        async with create_connected_server_and_client_session(build(OlderBrain())) as c:
+            status = body(await c.call_tool("freefall_wait_task", {"id": 4, "timeout_s": 10}))
+            assert status["state"] == "stopped" and status["timed_out"] is False
+
+    asyncio.run(run())
+
+
+def test_the_timeout_is_how_long_it_keeps_checking(monkeypatch):
+    """A task that ends after timeout_s but by the next check comes back as a
+    result (timed_out false), never as a timeout with its outcome missing."""
+    monkeypatch.setattr(freefall_mcp, "WAIT_POLL_S", 0.6)
+
+    class EndsLate(Scripted):
+        def __init__(self):
+            self.t0 = None
+
+        async def call(self, op, **args):
+            now = asyncio.get_running_loop().time()
+            self.t0 = self.t0 or now
+            done = now - self.t0 >= 1.1  # after the 1 s budget, before the check at 1.2 s
+            return dict(task_id=1, state="done" if done else "active", outcome="completed" if done else None)
+
+    async def run():
+        async with create_connected_server_and_client_session(build(EndsLate())) as c:
+            status = body(await c.call_tool("freefall_wait_task", {"id": 1, "timeout_s": 1}))
+            assert status["outcome"] == "completed" and status["timed_out"] is False
 
     asyncio.run(run())
