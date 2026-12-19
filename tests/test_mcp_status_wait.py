@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -21,6 +23,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from freefall import mcp as freefall_mcp
 from freefall.mcp import build
 from test_server import client, until
+from ws_test_server import socket_dir
 
 
 def body(result) -> dict:
@@ -117,9 +120,21 @@ class LocalSession:
         self.closed = True
 
 
-def bridge_with_local_sessions(monkeypatch, tmp_path):
+# macOS refuses a Unix socket path of 104 bytes or more, and pytest's own temp
+# folder under a long checkout (make ci's .scratch/pytest-tmp) easily passes it.
+SOCKET_PATH_MAX = 103
+
+
+@pytest.fixture
+def short_dir():
+    with socket_dir() as tmp:
+        yield Path(tmp)
+
+
+def bridge_with_local_sessions(monkeypatch, directory):
     LocalSession.made = []
-    path = tmp_path / "control.sock"
+    path = directory / "control.sock"
+    assert len(os.fsencode(path)) <= SOCKET_PATH_MAX, path
     monkeypatch.setattr(freefall_mcp, "socket_path", lambda _: path)
     monkeypatch.setattr(freefall_mcp, "load_config", lambda: None)
     monkeypatch.setattr(freefall_mcp, "Session", LocalSession)
@@ -143,15 +158,19 @@ def text(result) -> str:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the brain's control socket is a Unix socket here")
-def test_wait_never_returns_another_tasks_result_after_the_local_session_is_replaced(monkeypatch, tmp_path):
+def test_wait_never_returns_another_tasks_result_after_the_local_session_is_replaced(monkeypatch, short_dir):
     monkeypatch.setattr(freefall_mcp, "WAIT_POLL_S", 0.05)
-    bridge, path = bridge_with_local_sessions(monkeypatch, tmp_path)
+    bridge, path = bridge_with_local_sessions(monkeypatch, short_dir)
 
     async def run():
         async with create_connected_server_and_client_session(build(bridge)) as c:
             waiting = asyncio.create_task(c.call_tool("freefall_wait_task", {"id": 1, "timeout_s": 10}))
-            while not LocalSession.made:
-                await asyncio.sleep(0.01)  # first lookup: local session 1, task 1 active
+            deadline = asyncio.get_running_loop().time() + 5
+            while not LocalSession.made:  # first lookup: local session 1, task 1 active
+                if waiting.done():  # failed before it (a socket error): fail now, not at a timeout
+                    pytest.fail(f"the wait ended before its first lookup: {text(waiting.result())}")
+                assert asyncio.get_running_loop().time() < deadline, "no first lookup within 5 s"
+                await asyncio.sleep(0.01)
             server = await app_answers(path)
             assert body(await c.call_tool("freefall_status", {})) == {"mode": "dry-run"}
             server.close()
@@ -166,10 +185,10 @@ def test_wait_never_returns_another_tasks_result_after_the_local_session_is_repl
     asyncio.run(run())
 
 
-def test_wait_on_one_local_session_keeps_its_task(monkeypatch, tmp_path):
+def test_wait_on_one_local_session_keeps_its_task(monkeypatch, short_dir):
     """Same-session control: no switch, so the wait follows task 1 to its end."""
     monkeypatch.setattr(freefall_mcp, "WAIT_POLL_S", 0.01)
-    bridge, _ = bridge_with_local_sessions(monkeypatch, tmp_path)
+    bridge, _ = bridge_with_local_sessions(monkeypatch, short_dir)
     answers = iter(["active", "active", "done"])
 
     async def call(self, op, **args):
@@ -262,8 +281,8 @@ def test_status_from_an_older_brain_says_to_update_it():
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the brain's control socket is a Unix socket here")
-def test_status_from_an_older_app_brain_does_not_fall_back_to_a_local_session(monkeypatch, tmp_path):
-    bridge, path = bridge_with_local_sessions(monkeypatch, tmp_path)
+def test_status_from_an_older_app_brain_does_not_fall_back_to_a_local_session(monkeypatch, short_dir):
+    bridge, path = bridge_with_local_sessions(monkeypatch, short_dir)
 
     async def handle(reader, writer):
         await reader.readline()
