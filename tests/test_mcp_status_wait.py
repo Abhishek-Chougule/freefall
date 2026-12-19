@@ -134,7 +134,8 @@ def short_dir():
 def bridge_with_local_sessions(monkeypatch, directory):
     LocalSession.made = []
     path = directory / "control.sock"
-    assert len(os.fsencode(path)) <= SOCKET_PATH_MAX, path
+    if sys.platform != "win32":  # Windows reaches the brain over a loopback port, not this path
+        assert len(os.fsencode(path)) <= SOCKET_PATH_MAX, path
     monkeypatch.setattr(freefall_mcp, "socket_path", lambda _: path)
     monkeypatch.setattr(freefall_mcp, "load_config", lambda: None)
     monkeypatch.setattr(freefall_mcp, "Session", LocalSession)
