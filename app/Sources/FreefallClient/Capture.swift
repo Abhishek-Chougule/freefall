@@ -452,6 +452,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     public func stop() {
         if let o = drawObserver { NotificationCenter.default.removeObserver(o); drawObserver = nil }
+        if let o = unlockObserver { DistributedNotificationCenter.default().removeObserver(o); unlockObserver = nil }
         stopLock.lock()
         _stopped = true
         stopLock.unlock()
@@ -515,7 +516,98 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
         onError?("capture stopped: \(error.localizedDescription)")
+        guard stream === self.stream else { return }  // an earlier stream, already replaced
+        queue.async { [weak self] in self?.streamStopped() }
     }
+
+    // MARK: Restart after the system stops the stream (public #2351)
+
+    /// ScreenCaptureKit stops the stream on its own, for example when the Mac
+    /// is locked, and nothing started it again: the last frame (the lock
+    /// screen) stayed the newest until Freefall was reopened, and acting
+    /// waited for a fresh frame that never came. Now a stream that stopped
+    /// without stop() is started again with the same filter and
+    /// configuration: tried at once, every `restartRetry` seconds while
+    /// starting fails (the screen is still locked), and at once when the
+    /// screen unlocks. In Private mode only while the bound process instance
+    /// is still running.
+    var streamDied = false
+    var restartPending = false
+    var restartFailReported = false
+    var restartRetry = 2.0
+    var unlockObserver: NSObjectProtocol?
+    /// Start a new stream with the stream's own filter and `cfg`; answer on
+    /// the capture queue whether it runs. Replaceable in tests.
+    lazy var restartStream: (SCStreamConfiguration, @escaping (Bool) -> Void) -> Void = { [weak self] cfg, done in
+        guard let self, let filter = self.snapshotFilter else { return done(false) }
+        let s = SCStream(filter: filter, configuration: cfg, delegate: self)
+        Task {
+            do {
+                try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.queue)
+                try await s.startCapture()
+            } catch {
+                return self.queue.async { done(false) }
+            }
+            self.queue.async {
+                self.stream = s
+                if self.stopped {  // stop() came while starting: never keep it running
+                    self.stream = nil
+                    Task { try? await s.stopCapture() }
+                    return done(false)
+                }
+                done(true)
+            }
+        }
+    }
+
+    /// The stream stopped by itself. Runs on the capture queue.
+    func streamStopped() {
+        guard !stopped else { return }
+        streamDied = true
+        watchUnlock()
+        restartIfStopped()
+    }
+
+    /// Runs on the capture queue.
+    func restartIfStopped() {
+        guard streamDied, !stopped, !restartPending else { return }
+        if let id = bound, !boundAlive(id) { return }  // Private mode: never another process
+        restartPending = true
+        restartStream(configuration(for: display, full: fullDisplay)) { [weak self] running in
+            guard let self else { return }
+            self.restartPending = false
+            guard !self.stopped else { return }
+            if running {
+                self.streamDied = false
+                self.restartFailReported = false
+                self.gate.reset()  // the next frame goes out whole, not as a diff from before the stop
+                self.lastCallback = self.clock.now()
+                self.onLog?("capture restarted after the system stopped it")
+                return
+            }
+            if !self.restartFailReported {
+                self.restartFailReported = true
+                self.onLog?("capture could not restart yet; trying again every \(self.restartRetry) s")
+            }
+            self.queue.asyncAfter(deadline: .now() + self.restartRetry) { [weak self] in self?.restartIfStopped() }
+        }
+    }
+
+    /// Try again the moment the screen unlocks, instead of waiting for the
+    /// next retry. Delivered on the main queue: distributed notifications
+    /// need a run loop, and the capture queue has none.
+    func watchUnlock() {
+        guard unlockObserver == nil else { return }
+        unlockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Self.screenUnlocked, object: nil, queue: .main
+        ) { [weak self] _ in self?.screenDidUnlock() }
+    }
+
+    func screenDidUnlock() {
+        queue.async { [weak self] in self?.restartIfStopped() }
+    }
+
+    static let screenUnlocked = Notification.Name("com.apple.screenIsUnlocked")
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen else { return }
