@@ -214,8 +214,21 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         """Return the mode, the menu bar label, whether a task is running, whether the app is
         holding the screen back, and the model specs in use, plus the `providers` and `deciders`
         freefall_run_task accepts. No screenshot is taken or sent: use it before acting, and
-        freefall_observe when you need the screen."""
-        return await bridge.call("status")
+        freefall_observe when you need the screen. With the app connected, the app's brain
+        answers, so it must be new enough to have this tool too (v0.3.0 is not); an older one
+        gives an error that says to update it."""
+        try:
+            return await bridge.call("status")
+        except ValueError as exc:
+            if str(exc) != "unknown operation":
+                raise
+            # An older brain with the app connected (public #1941): its answer is
+            # the only true one, so no local fallback, which would describe
+            # another session. The other tools still work with it.
+            raise ValueError(
+                "the running Freefall brain is older than this MCP server and has no status: "
+                "update the app or the brain to the same version, or use freefall_observe"
+            ) from None
 
     @m.tool()
     async def freefall_tasks() -> list[dict]:

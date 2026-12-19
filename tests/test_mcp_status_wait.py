@@ -235,3 +235,51 @@ def test_the_timeout_is_how_long_it_keeps_checking(monkeypatch):
             assert status["outcome"] == "completed" and status["timed_out"] is False
 
     asyncio.run(run())
+
+
+def test_status_from_an_older_brain_says_to_update_it():
+    """A brain from before the status op (v0.3.0, with the app connected)
+    answers "unknown operation". The tool says to update it, and does not
+    answer from a local session, which would describe another session."""
+
+    class OlderBrain(Scripted):
+        def __init__(self):
+            self.ops = []
+
+        async def call(self, op, **args):
+            self.ops.append(op)
+            raise ValueError("unknown operation")
+
+    async def run():
+        brain = OlderBrain()
+        async with create_connected_server_and_client_session(build(brain)) as c:
+            result = await c.call_tool("freefall_status", {})
+            assert result.isError and "older than this MCP server" in text(result)
+            assert "update" in text(result) and "freefall_observe" in text(result)
+            assert brain.ops == ["status"]  # asked once, no fallback
+
+    asyncio.run(run())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the brain's control socket is a Unix socket here")
+def test_status_from_an_older_app_brain_does_not_fall_back_to_a_local_session(monkeypatch, tmp_path):
+    bridge, path = bridge_with_local_sessions(monkeypatch, tmp_path)
+
+    async def handle(reader, writer):
+        await reader.readline()
+        writer.write(json.dumps({"error": "unknown operation"}).encode() + b"\n")
+        await writer.drain()
+        writer.close()
+
+    async def run():
+        server = await asyncio.start_unix_server(handle, path=str(path))
+        try:
+            async with create_connected_server_and_client_session(build(bridge)) as c:
+                result = await c.call_tool("freefall_status", {})
+                assert result.isError and "older than this MCP server" in text(result)
+                assert LocalSession.made == []
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(run())
